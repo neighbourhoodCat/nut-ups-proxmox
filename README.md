@@ -1,17 +1,17 @@
 # NUT + APC UPS on Proxmox: Graceful Shutdown on Power Loss
 
-A from-scratch guide to getting a USB-connected APC UPS to shut your Proxmox host down safely when the power goes out, and then to switch the UPS off afterward so everything comes back clean. Written against a real setup (APC Back-UPS BX950MI on a Proxmox host), tested against an actual outage.
+How to make a USB-connected APC UPS shut a Proxmox host down cleanly on power loss, then switch the UPS off so everything restarts clean when power returns. Tested on a real outage with an APC Back-UPS BX950MI.
 
-This is the standalone case: the UPS plugs into the same machine that monitors it and shuts itself down. Sharing the UPS with *other* machines on the network is covered as an optional add-on in section 14, and the Proxmox-specific parts (guest shutdown time, BIOS power-on, notifications) in section 15.
+This covers the standalone case: the UPS is plugged into the host that monitors it. Section 14 covers sharing the UPS with other machines, section 15 the Proxmox-specific parts.
 
 ## Tested on
 
-- **Proxmox VE:** 9.2.4, re-checked on 9.3.1 (`pveversion`)
-- **Kernel:** 7.0.14-4-pve, re-checked on 7.0.14-31-pve (`uname -r`)
-- **NUT:** 2.8.1, Debian package `2.8.1-5+deb13u1` (`upsd -V`)
+- **Proxmox VE:** 9.2.4, re-checked on 9.3.1
+- **Kernel:** 7.0.14-4-pve, re-checked on 7.0.14-31-pve
+- **NUT:** 2.8.1 (Debian package `2.8.1-5+deb13u1`)
 - **Hardware:** APC Back-UPS BX950MI (USB)
 
-These are the versions this was verified against, not hard requirements. The steps should hold across nearby Proxmox and NUT releases, but the killpower specifics are worth re-checking if your NUT major version differs (the `allow_killpower` runtime-flag approach here is current as of NUT 2.8.x).
+Nearby versions should work. If your NUT major version differs, re-check the killpower part (section 9), which relies on NUT 2.8.x behaviour.
 
 ---
 
@@ -20,14 +20,14 @@ These are the versions this was verified against, not hard requirements. The ste
 1. [How it fits together](#1-how-it-fits-together)
 2. [Prerequisites](#2-prerequisites)
 3. [Install NUT](#3-install-nut)
-4. [Find the right driver](#4-find-the-right-driver)
-5. [ups.conf: define the UPS](#5-upsconf-define-the-ups)
-6. [upsd.conf: the server](#6-upsdconf-the-server)
-7. [upsd.users: logins](#7-upsdusers-logins)
-8. [upsmon.conf: the shutdown rules](#8-upsmonconf-the-shutdown-rules)
-9. [killpower: switching the UPS off](#9-killpower-switching-the-ups-off)
-10. [Start everything](#10-start-everything)
-11. [Check it's talking](#11-check-its-talking)
+4. [Find the driver](#4-find-the-driver)
+5. [ups.conf](#5-upsconf)
+6. [upsd.conf](#6-upsdconf)
+7. [upsd.users](#7-upsdusers)
+8. [upsmon.conf](#8-upsmonconf)
+9. [killpower](#9-killpower)
+10. [Start the services](#10-start-the-services)
+11. [Check and test](#11-check-and-test)
 12. [Monthly battery self-test](#12-monthly-battery-self-test)
 13. [Troubleshooting](#13-troubleshooting)
 14. [Optional: a second machine on the same UPS](#14-optional-a-second-machine-on-the-same-ups)
@@ -37,82 +37,78 @@ These are the versions this was verified against, not hard requirements. The ste
 
 ## 1. How it fits together
 
-NUT isn't one program, it's three, and understanding that up front saves you a lot of head-scratching later. When something breaks, it's almost always one of the three not talking to the next.
+NUT is three programs. When something breaks, it is usually one of them not talking to the next.
 
-| Piece | What it does |
+| Piece | Job |
 |---|---|
-| **Driver** (`usbhid-ups` for USB APC units) | Talks to the UPS over USB, feeds its readings to `upsd` |
-| **Server** (`upsd`) | Collects the driver's data, serves it to anything that asks |
-| **Monitor** (`upsmon`) | Watches `upsd`, decides when to trigger the shutdown |
+| **Driver** (`usbhid-ups`) | Reads the UPS over USB and passes the data to `upsd` |
+| **Server** (`upsd`) | Serves that data to clients |
+| **Monitor** (`upsmon`) | Watches `upsd` and triggers the shutdown |
 
-The chain during an outage looks like this:
+During an outage:
 
 ```
 Power goes out
-  → driver sees the UPS switch to battery, reports "OB" (on battery) to upsd
-  → upsmon polls upsd, sees OB
-  → battery drops to the low threshold → UPS reports "LB" (low battery)
+  → driver reports OB (on battery)
+  → upsmon sees OB
+  → battery hits the low threshold, UPS reports LB (low battery)
   → upsmon runs the shutdown command
-  → host shuts down cleanly
-  → killpower cuts the UPS output so it doesn't drain to zero
+  → host shuts down
+  → killpower turns the UPS output off
 ```
 
-Three links, three things you can test independently: does the host see the UPS at all, does the monitor notice a state change, and does the full shutdown-plus-killpower sequence complete in order. The last one is the one people skip and the one that actually matters.
+Test each step separately: the host sees the UPS, the monitor notices a state change, and the full shutdown plus killpower completes. The last test is the one people skip.
 
 ---
 
 ## 2. Prerequisites
 
-- A USB-connected UPS (this assumes APC; other brands just mean a different driver name in step 4)
-- Root or sudo on the host
-- The USB cable actually plugged in, separate from the power cable
+- A USB-connected UPS (this guide uses APC; other brands need a different driver)
+- Root on the host
+- The USB data cable plugged in
 
-Before touching NUT, confirm the machine sees the UPS at the USB level:
+Check that the host sees the UPS:
 
 ```bash
 lsusb
 ```
 
-You want a line mentioning the maker: `American Power Conversion` for APC. If it's not there, the USB side isn't connected properly, and nothing downstream will work until it is.
+Look for `American Power Conversion`. If it is missing, fix the USB connection first.
 
 ---
 
 ## 3. Install NUT
-
-On Proxmox (Debian-based):
 
 ```bash
 apt update
 apt install nut
 ```
 
-That pulls in both `nut-server` and `nut-client`. Run it directly on the Proxmox host, not in an LXC or VM. It needs raw USB access, and passing that through to a container is more hassle than it's worth for this.
+This installs `nut-server` and `nut-client`. Install it on the Proxmox host itself, not in a VM or LXC, because it needs direct USB access.
 
-Then tell NUT which role this machine plays. File: `/etc/nut/nut.conf`
+Set the mode in `/etc/nut/nut.conf`:
 
 ```ini
 MODE=standalone
 ```
 
-The package ships with `MODE=none`, which means "NUT is not configured, don't run it". `nut.conf(5)` marks `MODE` as required, and the shutdown hook NUT installs (`/usr/lib/systemd/system-shutdown/nutshutdown`) reads this file too, so set it before anything else. `standalone` is right for one UPS protecting this one host. If you later let other machines read this UPS over the network (section 14), switch it to `netserver`.
+The package ships with `MODE=none` (not configured). `nut.conf(5)` marks `MODE` as required, and NUT's shutdown hook also reads it. Use `standalone` for one UPS protecting one host, or `netserver` if other machines will read the UPS (section 14).
 
 ---
 
-## 4. Find the right driver
+## 4. Find the driver
 
 ```bash
 nut-scanner -U
 ```
 
-For pretty much any USB APC unit the answer is `usbhid-ups`, but check rather than assume. The scanner will print the driver name and a port value. Older serial APC units use `apcsmart` instead, and other brands differ entirely.
+USB APC units almost always use `usbhid-ups`. Older serial APC units use `apcsmart`.
 
 ---
 
-## 5. ups.conf: define the UPS
+## 5. ups.conf
 
-File: `/etc/nut/ups.conf`
-
-Add at the bottom:
+Add to `/etc/nut/ups.conf`:
 
 ```ini
 [apc]
@@ -123,27 +119,27 @@ Add at the bottom:
     allow_killpower = 1
 ```
 
-`[apc]` is the name this UPS goes by everywhere else in the config. Pick it once and stay consistent, because a mismatch here is a classic "why won't it work" bug later.
-
-Two lines are worth calling out. `override.battery.charge.low = 45` tells NUT to treat 45% as the low-battery mark instead of waiting for the UPS's own (often much lower) threshold. That gives the host more runway to shut down properly before the battery's actually in trouble. And `allow_killpower = 1` permits NUT to power the UPS fully off at the end of shutdown, which the killpower service in step 9 relies on.
+- `[apc]` is the UPS name used in every other file. Keep it the same everywhere.
+- `override.battery.charge.low = 45` treats 45% as low battery instead of the UPS's own, much lower default. This leaves time for a clean shutdown.
+- `allow_killpower = 1` lets NUT turn the UPS off at the end of shutdown (section 9).
 
 ---
 
-## 6. upsd.conf: the server
+## 6. upsd.conf
 
-File: `/etc/nut/upsd.conf`
+`/etc/nut/upsd.conf`:
 
 ```ini
 LISTEN 127.0.0.1 3493
 ```
 
-Localhost only, so the server will only answer programs on this same machine. That's what you want for a standalone setup; it's simpler and it isn't exposing anything to the network. Only widen this if you set up the optional second machine in section 14, and even then, scope it to a trusted subnet rather than throwing it open.
+Localhost only. Add a LAN address only if you set up section 14, and firewall it.
 
 ---
 
-## 7. upsd.users: logins
+## 7. upsd.users
 
-File: `/etc/nut/upsd.users`
+`/etc/nut/upsd.users`:
 
 ```ini
 [admin]
@@ -156,11 +152,10 @@ File: `/etc/nut/upsd.users`
     upsmon primary
 ```
 
-Swap in real passwords, different ones for each, and note them somewhere. They come up again in the next two steps.
+Use two different real passwords. You need them again in sections 8, 9 and 12.
 
-`admin` is the account you'll use by hand for testing and manual commands. `upsmon` is what the monitor uses internally. `upsmon primary` marks this host as the one responsible for triggering shutdown, as opposed to just observing another host's UPS.
-
-Then lock the file down, since it holds passwords:
+- `admin` is for manual commands and tests.
+- `upsmon` is used by the monitor. `upsmon primary` makes this host responsible for the shutdown.
 
 ```bash
 chmod 640 /etc/nut/upsd.users
@@ -168,11 +163,9 @@ chmod 640 /etc/nut/upsd.users
 
 ---
 
-## 8. upsmon.conf: the shutdown rules
+## 8. upsmon.conf
 
-File: `/etc/nut/upsmon.conf`
-
-This is the important one. It defines what actually happens when the power's out.
+`/etc/nut/upsmon.conf`:
 
 ```ini
 MONITOR apc@localhost 1 upsmon choose_a_different_strong_password primary
@@ -187,27 +180,25 @@ DEADTIME 15
 FINALDELAY 5
 ```
 
-The password in the `MONITOR` line has to match the `upsmon` password from step 7 exactly. Get it wrong and the monitor can't log in to watch the UPS.
+The password in `MONITOR` must match the `upsmon` password in `upsd.users`.
 
-The lines that matter most:
-
-| Directive | What it controls |
+| Directive | Meaning |
 |---|---|
-| `MONITOR apc@localhost 1 ... primary` | The `1` is how many power supplies this UPS represents (one, for a single UPS); `primary` means this host owns the shutdown call |
-| `SHUTDOWNCMD` | The literal command run when it's time to go down. `shutdown -h +0` is immediate |
-| `POWERDOWNFLAG` | Path to a marker file `upsmon` drops right before shutdown, so the system remembers to also switch the UPS off |
-| `DEADTIME` | How many seconds without contact before the UPS is declared unreachable. Set it too low and a brief USB hiccup can trigger a false shutdown |
-| `FINALDELAY` | Grace period before shutdown actually fires once triggered |
+| `MONITOR ... 1 ... primary` | One power supply from this UPS; this host owns the shutdown |
+| `SHUTDOWNCMD` | Command run at shutdown time |
+| `POWERDOWNFLAG` | File written before shutdown so the UPS is also turned off |
+| `DEADTIME` | Seconds without contact before the UPS counts as lost. Too low and a USB glitch can cause a false shutdown |
+| `FINALDELAY` | Seconds to wait before running `SHUTDOWNCMD` |
 
 ---
 
-## 9. killpower: switching the UPS off
+## 9. killpower
 
-Here's the problem this solves. Without it, the host shuts down fine, but the UPS just keeps running on battery, powering nothing, until it drains flat. If the outage is still going at that point, recovery is messier than it needs to be. Killpower tells the UPS to switch itself off once the host is down, so when mains power returns the UPS wakes up fresh and the host cold-boots clean.
+Without killpower, the host shuts down but the UPS keeps running on battery until it is empty. With it, the UPS turns off after the host is down, and restarts cleanly when power returns.
 
-For USB APC units there's a wrinkle: the driver needs the `allow_killpower` flag set at runtime before the UPS will honour the kill command, and that flag doesn't reliably survive a driver restart. The fix is a small service that re-sets the flag every time the driver comes up, with a retry loop because the UPS isn't always ready to answer the instant the driver starts.
+On USB APC units the driver also needs the runtime flag `allow_killpower`, and the flag can be lost when the driver restarts. This service sets it every time the driver starts, retrying until the UPS answers.
 
-Create `/etc/systemd/system/nut-killpower.service`:
+`/etc/systemd/system/nut-killpower.service`:
 
 ```ini
 [Unit]
@@ -231,7 +222,7 @@ RemainAfterExit=yes
 WantedBy=multi-user.target nut-driver@apc.service
 ```
 
-Use your real `admin` password in the `ExecStart` line. Because the file now holds a password, make it readable by root only (unit files are world-readable by default), then enable it:
+Put the real `admin` password in `ExecStart`. The file now contains a password, so restrict it:
 
 ```bash
 chmod 600 /etc/systemd/system/nut-killpower.service
@@ -239,20 +230,18 @@ systemctl daemon-reload
 systemctl enable --now nut-killpower.service
 ```
 
-Check that the flag actually took:
+Check:
 
 ```bash
-upsc apc@localhost driver.flag.allow_killpower   # should print 1
-journalctl -t nut-killpower -b                    # one "rc=0 output=OK" line
+upsc apc@localhost driver.flag.allow_killpower   # 1
+journalctl -t nut-killpower -b                    # ends with rc=0 output=OK
 ```
 
-A first attempt failing with `Connection refused` and the second one succeeding is normal on boot. That's just the retry loop doing its job.
-
-The `PartOf` and `After` tie this to the driver's lifecycle, so it re-runs whenever the driver restarts, which is exactly when the flag would otherwise get lost. It's a bit inelegant with the 30-attempt loop, but it's dependable, and dependable is what you want from the one piece you only find out failed during an actual blackout.
+A `Connection refused` on the first attempt at boot is normal.
 
 ---
 
-## 10. Start everything
+## 10. Start the services
 
 ```bash
 systemctl enable nut-server nut-client
@@ -261,13 +250,13 @@ systemctl start nut-server nut-client
 
 ---
 
-## 11. Check it's talking
+## 11. Check and test
 
 ```bash
 upsc apc@localhost
 ```
 
-You should get a full readout. The fields worth eyeballing:
+Key fields:
 
 ```
 battery.charge: 100
@@ -277,48 +266,42 @@ device.mfr: American Power Conversion
 device.model: Back-UPS BX950MI
 ```
 
-`ups.status: OL` is "on line": mains fine, UPS idling. That's the healthy resting state.
+`OL` means on line power.
 
-**Testing it, safest first:**
+**Safe test:** unplug the UPS from the wall (not the host from the UPS). `ups.status` should change to `OB`. Plug it back in and it returns to `OL`. Nothing shuts down.
 
-The harmless test is to pull the UPS plug from the *wall* (not the host from the UPS). The host stays up on battery; `ups.status` should flip to `OB`. Plug it back in and it returns to `OL`. That confirms detection works without triggering anything.
-
-The full test actually runs the shutdown, so only do it when you're ready for the host to go down:
+**Full test** (the host will shut down):
 
 ```bash
 upsmon -c fsd
 ```
 
-That fires the complete sequence exactly as a real outage would: shutdown triggers, killpower cuts output, and the host should cold-boot clean when power's back. Worth doing once, deliberately, so you've seen the whole chain work end to end rather than trusting it on paper.
+This runs the real sequence: shutdown, killpower, then the host should boot again when the UPS comes back. Do it once so you know the whole chain works.
 
 ---
 
 ## 12. Monthly battery self-test
 
-UPS batteries degrade quietly, and the day you want to discover a dead battery is any day except during a real outage. A scheduled self-test forces a brief real discharge to check actual capacity.
-
-Put it in its own cron file:
+A scheduled self-test catches a dead battery before an outage does.
 
 ```bash
 cat > /etc/cron.d/ups-selftest <<'CRON'
-# 1st of every month, 10:00, quick battery self-test
+# 1st of every month at 10:00
 0 10 1 * * root /usr/bin/upscmd -u admin -p choose_a_strong_password apc@localhost test.battery.start.quick
 CRON
 chmod 600 /etc/cron.d/ups-selftest
 ```
 
-Two choices here are deliberate:
+- `chmod 600` because the file contains the admin password.
+- Run it in the daytime. The test puts the load on the battery; if the battery is dead the host can lose power, and at night that may hit your backup jobs (vzdump, PBS, scrubs).
 
-- **`chmod 600`**, because the line contains the admin password.
-- **Daytime, not 3am.** A battery test briefly moves the load onto the battery. If the battery has quietly died, the host can lose power mid-test. On a Proxmox box the small hours are usually when backups run (vzdump, PBS jobs, ZFS scrubs). Run the test at an hour when you're likely to be around and nothing heavy is writing to disk.
-
-Check how it went whenever:
+Result:
 
 ```bash
 upsc apc@localhost ups.test.result
 ```
 
-Results read as `Done and passed`, `Done and warning`, or `In progress`.
+`Done and passed`, `Done and warning` or `In progress`.
 
 ---
 
@@ -326,66 +309,66 @@ Results read as `Done and passed`, `Done and warning`, or `In progress`.
 
 | Symptom | Likely cause |
 |---|---|
-| `upsc` returns "Data stale" | Driver isn't running. Check `upsdrvctl status` and reseat the USB cable |
-| `Connection failure: Connection refused` | `upsd` isn't running, or wrong bind address in `upsd.conf` |
-| Driver won't claim the device | Something else is holding the USB port, commonly a leftover `apcupsd`; `apt remove apcupsd` if you're migrating from it |
-| Shutdown triggers but UPS never powers off | killpower didn't run, or `POWERDOWNFLAG` path doesn't match between `upsmon.conf` and the service |
-| Host doesn't boot back when power returns | Check the UPS's own auto-restart-on-AC setting (varies by model, sometimes a firmware/physical option on the unit) |
-| Boot log shows an "ordering cycle" note involving `nut-driver@apc` and `nut-server` | systemd broke a dependency loop on stop; usually harmless, but worth confirming both come up cleanly after a reboot with `systemctl status nut-server nut-driver@apc.service` |
+| `upsc` says "Data stale" | Driver not running. Check `upsdrvctl status`, reseat the USB cable |
+| `Connection refused` | `upsd` not running, or wrong `LISTEN` address |
+| Driver cannot claim the device | Another program holds the USB port, usually `apcupsd`. Remove it |
+| Host shuts down but UPS stays on | killpower did not run, or the `POWERDOWNFLAG` path is wrong |
+| Host does not boot when power returns | Check the UPS auto-restart setting and the BIOS setting in section 15 |
+| "ordering cycle" between `nut-driver@apc` and `nut-server` in the boot log | Usually harmless. Confirm both are running after boot |
 
-Messages that look alarming but are harmless:
+Harmless messages:
 
 | Message | Meaning |
 |---|---|
-| `Init SSL without certificate database` (from `upsc`, `upsrw`) | The client was built with SSL support and found no certificate store. Fine on localhost and a trusted LAN |
-| `upsnotify: failed to notify about state 2: no notification tech defined` | NUT tried to tell a service manager about its state and has no supported method; it says it once and stops |
-| `send_to_all: write ... failed ... Broken pipe` at shutdown | The driver tried to talk to `upsd` after it had already stopped. Normal during a reboot |
-| `battery.mfr.date: 2001/01/01` | Many APC units report a placeholder date. Write the real install date on the battery instead |
-| `nut-killpower`: `attempt 1: rc=1 ... Connection refused` then `attempt 2: rc=0 output=OK` | The retry loop from section 9 working as intended |
+| `Init SSL without certificate database` | No certificate store for the client. Fine on localhost or a trusted LAN |
+| `upsnotify: ... no notification tech defined` | Logged once, can be ignored |
+| `send_to_all: write ... Broken pipe` at shutdown | Driver writing to an already-stopped `upsd` |
+| `battery.mfr.date: 2001/01/01` | Placeholder date reported by many APC units |
+| `nut-killpower` attempt 1 fails, attempt 2 OK | The retry loop working |
 
-When you're stuck, this is the command that usually names the actual problem. The last handful of lines tend to spell it out:
+Logs:
 
 ```bash
 journalctl -u nut-server -u nut-monitor -u nut-driver@apc -n 30
 ```
 
-(`nut-client` is an alias of `nut-monitor`, so `journalctl -u nut-client` shows nothing on current Debian packages.)
+`nut-client` is an alias of `nut-monitor`, so `journalctl -u nut-client` shows nothing.
 
-A quick health check of the whole chain, read-only:
+Health check:
 
 ```bash
 systemctl is-active nut-driver@apc nut-server nut-monitor nut-killpower
 upsc apc@localhost ups.status                       # OL
 upsc apc@localhost driver.flag.allow_killpower      # 1
 upsc apc@localhost ups.test.result                  # Done and passed
-upsc -c apc@localhost                               # who is monitoring
-ls /usr/lib/systemd/system-shutdown/nutshutdown     # the hook that runs killpower
+upsc -c apc@localhost                               # connected clients
+ls /usr/lib/systemd/system-shutdown/nutshutdown     # shutdown hook that runs killpower
 ```
 
 ---
 
 ## 14. Optional: a second machine on the same UPS
 
-> **Status: written from the NUT man pages and the primary-side config above, not yet run end to end on a second host.** Test it with the wall-plug test from section 11 before you trust it.
+> **Not yet tested on a second host.** Run the wall-plug test from section 11 before relying on it.
 
-If a second machine (another Proxmox node, a NAS, a mini PC) is plugged into the same UPS but only one of them can have the USB cable, the USB host becomes the **primary** and the others become **secondaries**. A secondary is not just watching: when the battery runs low it shuts *itself* down too, and the primary waits for it before going down and cutting the power.
+When several machines share one UPS, the one with the USB cable is the **primary** and the others are **secondaries**. On low battery the secondaries shut themselves down, and the primary waits for them before shutting down and turning the UPS off.
 
-### On the primary (the host with the USB cable)
+### Primary
 
-1. Switch the mode, because `upsd` is now going to answer the network. `/etc/nut/nut.conf`:
+1. `/etc/nut/nut.conf`:
 
    ```ini
    MODE=netserver
    ```
 
-2. Listen on the LAN address as well as localhost. Name the address, don't use `0.0.0.0`. `/etc/nut/upsd.conf`:
+2. `/etc/nut/upsd.conf`, listen on a specific LAN address (not `0.0.0.0`):
 
    ```ini
    LISTEN 127.0.0.1 3493
    LISTEN 192.168.1.10 3493
    ```
 
-3. Add a login for the secondaries. `/etc/nut/upsd.users`:
+3. `/etc/nut/upsd.users`:
 
    ```ini
    [secondary]
@@ -393,18 +376,18 @@ If a second machine (another Proxmox node, a NAS, a mini PC) is plugged into the
        upsmon secondary
    ```
 
-   The `upsmon secondary` line is required: it grants the rights a remote `upsmon` needs to log in and follow the UPS (`upsd.users(5)`). A user with only a password can read values with `upsc` but cannot act as a monitor. Keep one `[name]` section per user. A duplicated section is easy to create by pasting twice and confusing to debug.
+   `upsmon secondary` is required for a remote `upsmon` to log in (`upsd.users(5)`). Keep only one section per user name.
 
-4. Allow port 3493 from the secondaries only. With the Proxmox firewall enabled, add a host rule (Datacenter or node → Firewall → Add: direction `in`, action `ACCEPT`, protocol `tcp`, dest. port `3493`, source = the secondary's IP). Without a firewall, any machine on the LAN can at least try to log in.
+4. Allow TCP 3493 from the secondaries only (Proxmox firewall: direction `in`, `ACCEPT`, `tcp`, port `3493`, source = secondary IP).
 
-5. Apply:
+5. Apply and check:
 
    ```bash
    systemctl restart nut-server
-   ss -ltnp | grep 3493        # both addresses should be listed
+   ss -ltnp | grep 3493
    ```
 
-### On each secondary
+### Each secondary
 
 ```bash
 apt install nut-client
@@ -431,80 +414,76 @@ systemctl enable --now nut-monitor
 upsc apc@192.168.1.10 ups.status      # OL
 ```
 
-Back on the primary, `upsc -c apc@localhost` should now list the secondary's IP next to `127.0.0.1`.
+On the primary, `upsc -c apc@localhost` should now list the secondary.
 
-### What happens during an outage
+### Shutdown order
 
 ```
-LB (or charge < battery.charge.low) on the primary
-  → primary sets FSD on the UPS
-  → each secondary sees FSD, shuts itself down, its upsmon logs out
-  → primary waits for them (at most HOSTSYNC seconds)
-  → primary shuts down, killpower runs, the UPS cuts its output after ups.delay.shutdown
+Low battery on the primary
+  → primary sets FSD
+  → secondaries shut down and log out
+  → primary waits up to HOSTSYNC seconds
+  → primary shuts down, UPS turns off after ups.delay.shutdown
 ```
 
-Two timing traps, both worse when the secondary is a Proxmox node with guests to stop:
+- The primary waits for secondaries to log out, not to finish shutting down. If a secondary takes longer than the primary's shutdown plus `ups.delay.shutdown` (20 s on the BX950MI), raise the delay if your UPS allows it: `upsrw -s ups.delay.shutdown=120 -u admin -p ... apc@localhost`.
+- Machines holding backups (PBS, NAS) should shut down first.
 
-- The power cut does not wait for the secondary to *finish*, only to log out. Measure the secondary's real shutdown time (section 15 shows how) and compare it with the primary's own shutdown time plus `ups.delay.shutdown` (`upsc apc ups.delay.shutdown`; 20 s on the BX950MI). If the secondary is slower, raise the delay on units that expose it as writable (`upsrw apc@localhost` lists it): `upsrw -s ups.delay.shutdown=120 -u admin -p ... apc@localhost`.
-- Put any machine that holds backups (a PBS VM, a NAS) on the side that goes down *first and cleanest*. A half-written backup datastore is worse than a missed backup.
+### Read-only clients
 
-### Watch-only clients
-
-Home Assistant's NUT integration, Uptime Kuma, a Grafana exporter and so on only read values. Give them their own user (with `upsmon secondary` if the tool asks for it) and nothing more. Never reuse `admin`.
+Home Assistant, Uptime Kuma and similar tools only read values. Give each its own user, never `admin`.
 
 ---
 
 ## 15. Proxmox specifics
 
-The steps above work on any Debian box. These are the parts that are particular to a Proxmox host.
+### Shutdown time
 
-### How long does the host take to shut down?
-
-When NUT runs `shutdown -h`, Proxmox first stops every guest (`pve-guests.service`), in reverse startup order, waiting for each one. That time comes out of your battery. Measure it from the last clean reboot instead of guessing:
+On shutdown, Proxmox stops all guests first, in reverse startup order. Measure how long that takes:
 
 ```bash
 journalctl -b -1 --no-pager | grep -E "Stopping pve-guests|Stopped pve-guests|Reached target shutdown.target"
 ```
 
-Example from the host this guide was written on (4 VMs and 5 LXCs running):
+Example (4 VMs, 5 LXCs):
 
 ```
 11:45:55  Stopping pve-guests.service - PVE guests...
-11:46:53  Stopped pve-guests.service - PVE guests.        ← 58 s for the guests
-11:47:10  Reached target shutdown.target - System Shutdown. ← 75 s in total
+11:46:53  Stopped pve-guests.service - PVE guests.        ← guests: 58 s
+11:47:10  Reached target shutdown.target - System Shutdown. ← total: 75 s
 ```
 
-Then compare with what the battery has left at the trigger point. `upsc apc` shows `battery.runtime` (seconds at the current load) and `battery.runtime.low`. With `override.battery.charge.low = 45`, the UPS still has roughly 45% of its runtime when the shutdown starts. On a lightly loaded 950 VA unit that is many minutes, far more than 75 s. The margin matters when the battery is old: runtime estimates get optimistic as batteries age, so check `ups.test.result` from the monthly test and re-check this sum after a battery swap or a big change in load.
+Compare this with the battery runtime left at 45% (`upsc apc battery.runtime`). On a lightly loaded 950 VA unit that is several minutes. Re-check as the battery ages, since runtime estimates become optimistic.
 
-### Make guests stop cleanly and quickly
+### Guests
 
-- **Install the QEMU guest agent in every VM** and enable it (`qm set <vmid> --agent enabled=1`). Without it, Proxmox can only send an ACPI power-button press, which some guests ignore, and then it waits for the full timeout.
-- **Set a startup order** (VM → Options → Start/Shutdown order). Shutdown runs in reverse, so give infrastructure such as DNS, the reverse proxy and storage/backup VMs a *low* order: they start first and stop last.
-- **Mind the shutdown timeout.** A guest that hangs holds up everything behind it. Set a per-guest `down` timeout (Start/Shutdown order → Shutdown timeout) for the slow ones so one stuck VM can't eat the battery.
+- Install and enable the QEMU guest agent in every VM (`qm set <vmid> --agent enabled=1`). Without it, some guests ignore the shutdown request and Proxmox waits for the full timeout.
+- Give DNS, reverse proxy and storage/backup guests a low startup order so they start first and stop last.
+- Set a shutdown timeout on slow guests so one stuck VM cannot use up the battery.
 
-Check what you have:
+Current settings:
 
 ```bash
 for id in $(qm list | awk 'NR>1{print $1}'); do echo "VM $id: $(qm config $id | grep -E '^(agent|startup|onboot):' | tr '\n' ' ')"; done
 for id in $(pct list | awk 'NR>1{print $1}'); do echo "CT $id: $(pct config $id | grep -E '^(startup|onboot):' | tr '\n' ' ')"; done
 ```
 
-### Coming back up
+### Power-on after an outage
 
-Killpower only helps if the host turns itself back on when the UPS restarts. That is a **BIOS/UEFI setting**, usually called *Restore on AC power loss*, *AC back* or *After power failure*: set it to **Power On** (not *Last state*, because the last state was "off" after NUT shut it down). Then set `onboot: 1` on the guests that should start by themselves.
+Set the BIOS/UEFI option *Restore on AC power loss* (or *AC back*, *After power failure*) to **Power On**, not *Last state*. Set `onboot: 1` on guests that should start automatically.
 
 ### Notifications
 
-`NOTIFYMSG` lines in `upsmon.conf` only change the text; by default upsmon just writes to syslog and runs `wall`. If you want to hear about it (Telegram, email, ntfy), you need a `NOTIFYCMD` script plus `NOTIFYFLAG <event> SYSLOG+WALL+EXEC` for the events you care about (`ONBATT`, `ONLINE`, `LOWBATT`, `FSD`, `COMMBAD`, `REPLBATT`). Until you add that, the only trace of a power cut is in `journalctl -u nut-monitor`.
+`NOTIFYMSG` only sets message text. To get alerts (Telegram, email, ntfy), add a `NOTIFYCMD` script and `NOTIFYFLAG <event> SYSLOG+WALL+EXEC` for events such as `ONBATT`, `ONLINE`, `LOWBATT`, `FSD`, `COMMBAD` and `REPLBATT`. Without it, power events only appear in `journalctl -u nut-monitor`.
 
 ---
 
-## Notes for your own setup
+## Notes
 
-- Confirm the driver string with `nut-scanner -U` rather than assuming `usbhid-ups`
-- If you bind `upsd` to anything beyond localhost, firewall port 3493 to trusted hosts only
-- Every password here is a placeholder. Swap in real ones, and don't commit the real `upsd.users` to a public repo (keep a redacted `.example` copy instead)
+- Check the driver with `nut-scanner -U`.
+- If `upsd` listens beyond localhost, firewall port 3493.
+- All passwords here are placeholders. Do not commit a real `upsd.users`.
 
 ---
 
-*Built and running on a Proxmox host with an APC Back-UPS BX950MI. The full shutdown chain (detection, graceful shutdown and killpower) has been verified against a real power outage, and the monthly battery self-test runs on schedule.*
+*Running on a Proxmox host with an APC Back-UPS BX950MI. The full chain (detection, shutdown, killpower) was verified in a real outage, and the monthly self-test runs on schedule.*
