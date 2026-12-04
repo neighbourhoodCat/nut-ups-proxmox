@@ -6,9 +6,9 @@ This is the standalone case: the UPS plugs into the same machine that monitors i
 
 ## Tested on
 
-- **Proxmox VE:** 9.2.4 (`pveversion`)
-- **Kernel:** 7.0.14-4-pve (`uname -r`)
-- **NUT:** 2.8.1 (`upsd -V`)
+- **Proxmox VE:** 9.2.4, re-checked on 9.3.1 (`pveversion`)
+- **Kernel:** 7.0.14-4-pve, re-checked on 7.0.14-31-pve (`uname -r`)
+- **NUT:** 2.8.1, Debian package `2.8.1-5+deb13u1` (`upsd -V`)
 - **Hardware:** APC Back-UPS BX950MI (USB)
 
 These are the versions this was verified against, not hard requirements — the steps should hold across nearby Proxmox and NUT releases, but the killpower specifics are worth re-checking if your NUT major version differs (the `allow_killpower` runtime-flag approach here is current as of NUT 2.8.x).
@@ -86,6 +86,14 @@ apt install nut
 ```
 
 That pulls in both `nut-server` and `nut-client`. Run it directly on the Proxmox host — not in an LXC or VM. It needs raw USB access, and passing that through to a container is more hassle than it's worth for this.
+
+Then tell NUT which role this machine plays. File: `/etc/nut/nut.conf`
+
+```ini
+MODE=standalone
+```
+
+The package ships with `MODE=none`, which means "NUT is not configured, don't run it". `nut.conf(5)` marks `MODE` as required, and the shutdown hook NUT installs (`/usr/lib/systemd/system-shutdown/nutshutdown`) reads this file too, so set it before anything else. `standalone` is right for one UPS protecting this one host. If you later let other machines read this UPS over the network (section 14), switch it to `netserver`.
 
 ---
 
