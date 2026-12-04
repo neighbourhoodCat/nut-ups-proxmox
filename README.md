@@ -333,10 +333,33 @@ Results read as `Done and passed`, `Done and warning`, or `In progress`.
 | Host doesn't boot back when power returns | Check the UPS's own auto-restart-on-AC setting (varies by model, sometimes a firmware/physical option on the unit) |
 | Boot log shows an "ordering cycle" note involving `nut-driver@apc` and `nut-server` | systemd broke a dependency loop on stop; usually harmless, but worth confirming both come up cleanly after a reboot with `systemctl status nut-server nut-driver@apc.service` |
 
+Messages that look alarming but are harmless:
+
+| Message | Meaning |
+|---|---|
+| `Init SSL without certificate database` (from `upsc`, `upsrw`) | The client was built with SSL support and found no certificate store. Fine on localhost and a trusted LAN |
+| `upsnotify: failed to notify about state 2: no notification tech defined` | NUT tried to tell a service manager about its state and has no supported method; it says it once and stops |
+| `send_to_all: write ... failed ... Broken pipe` at shutdown | The driver tried to talk to `upsd` after it had already stopped. Normal during a reboot |
+| `battery.mfr.date: 2001/01/01` | Many APC units report a placeholder date. Write the real install date on the battery instead |
+| `nut-killpower`: `attempt 1: rc=1 ... Connection refused` then `attempt 2: rc=0 output=OK` | The retry loop from section 9 working as intended |
+
 When you're stuck, this is the command that usually names the actual problem — the last handful of lines tend to spell it out:
 
 ```bash
-journalctl -u nut-server -u nut-client -n 20
+journalctl -u nut-server -u nut-monitor -u nut-driver@apc -n 30
+```
+
+(`nut-client` is an alias of `nut-monitor`, so `journalctl -u nut-client` shows nothing on current Debian packages.)
+
+A quick health check of the whole chain, read-only:
+
+```bash
+systemctl is-active nut-driver@apc nut-server nut-monitor nut-killpower
+upsc apc@localhost ups.status                       # OL
+upsc apc@localhost driver.flag.allow_killpower      # 1
+upsc apc@localhost ups.test.result                  # Done and passed
+upsc -c apc@localhost                               # who is monitoring
+ls /usr/lib/systemd/system-shutdown/nutshutdown     # the hook that runs killpower
 ```
 
 ---
