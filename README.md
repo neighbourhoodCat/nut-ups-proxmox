@@ -239,6 +239,8 @@ journalctl -t nut-killpower -b                    # ends with rc=0 output=OK
 
 A `Connection refused` on the first attempt at boot is normal.
 
+`chmod 600` only stops other users reading the file. Any local user can still see the command line, password included, with `systemctl show nut-killpower -p ExecStart` (checked as `nobody`), and briefly in `ps` while it runs. On a Proxmox host where only root logs in this is acceptable. If other people have shell access, don't reuse the `admin` password here.
+
 ---
 
 ## 10. Start the services
@@ -268,7 +270,7 @@ device.model: Back-UPS BX950MI
 
 `OL` means on line power.
 
-**Safe test:** unplug the UPS from the wall (not the host from the UPS). `ups.status` should change to `OB`. Plug it back in and it returns to `OL`. Nothing shuts down.
+**Safe test:** unplug the UPS from the wall (not the host from the UPS). `ups.status` should change to `OB`. Plug it back in within a few minutes and it returns to `OL`. Nothing shuts down as long as the battery stays above the 45% threshold.
 
 **Full test** (the host will shut down):
 
@@ -292,7 +294,7 @@ CRON
 chmod 600 /etc/cron.d/ups-selftest
 ```
 
-- `chmod 600` because the file contains the admin password.
+- `chmod 600` because the file contains the admin password (it is still visible in `ps` while the command runs, see section 9).
 - Run it in the daytime. The test puts the load on the battery; if the battery is dead the host can lose power, and at night that may hit your backup jobs (vzdump, PBS, scrubs).
 
 Result:
@@ -378,7 +380,7 @@ When several machines share one UPS, the one with the USB cable is the **primary
 
    `upsmon secondary` is required for a remote `upsmon` to log in (`upsd.users(5)`). Keep only one section per user name.
 
-4. Allow TCP 3493 from the secondaries only (Proxmox firewall: direction `in`, `ACCEPT`, `tcp`, port `3493`, source = secondary IP).
+4. NUT traffic, including the secondary's password, is not encrypted on the LAN. Keep it on a trusted network and allow TCP 3493 from the secondaries only (Proxmox firewall: direction `in`, `ACCEPT`, `tcp`, port `3493`, source = secondary IP).
 
 5. Apply and check:
 
@@ -459,7 +461,12 @@ Compare this with the battery runtime left at 45% (`upsc apc battery.runtime`). 
 
 - Install and enable the QEMU guest agent in every VM (`qm set <vmid> --agent enabled=1`). Without it, some guests ignore the shutdown request and Proxmox waits for the full timeout.
 - Give DNS, reverse proxy and storage/backup guests a low startup order so they start first and stop last.
-- Set a shutdown timeout on slow guests so one stuck VM cannot use up the battery.
+- Set a shutdown timeout on slow guests so one stuck VM cannot use up the battery:
+
+  ```bash
+  qm set <vmid> --startup order=2,down=60    # VM: stop order 2, wait at most 60 s
+  pct set <ctid> --startup order=1,down=30   # LXC
+  ```
 
 Current settings:
 
