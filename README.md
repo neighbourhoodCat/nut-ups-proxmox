@@ -230,12 +230,22 @@ RemainAfterExit=yes
 WantedBy=multi-user.target nut-driver@apc.service
 ```
 
-Use your real `admin` password in the `ExecStart` line. Then enable it:
+Use your real `admin` password in the `ExecStart` line. Because the file now holds a password, make it readable by root only (unit files are world-readable by default), then enable it:
 
 ```bash
+chmod 600 /etc/systemd/system/nut-killpower.service
 systemctl daemon-reload
-systemctl enable nut-killpower.service
+systemctl enable --now nut-killpower.service
 ```
+
+Check that the flag actually took:
+
+```bash
+upsc apc@localhost driver.flag.allow_killpower   # should print 1
+journalctl -t nut-killpower -b                    # one "rc=0 output=OK" line
+```
+
+A first attempt failing with `Connection refused` and the second one succeeding is normal on boot — that's the retry loop doing its job.
 
 The `PartOf` and `After` tie this to the driver's lifecycle, so it re-runs whenever the driver restarts — which is exactly when the flag would otherwise get lost. It's a bit inelegant with the 30-attempt loop, but it's dependable, and dependable is what you want from the one piece you only find out failed during an actual blackout.
 
@@ -286,14 +296,20 @@ That fires the complete sequence exactly as a real outage would — shutdown tri
 
 UPS batteries degrade quietly, and the day you want to discover a dead battery is any day except during a real outage. A scheduled self-test forces a brief real discharge to check actual capacity.
 
+Put it in its own cron file:
+
 ```bash
-crontab -e
+cat > /etc/cron.d/ups-selftest <<'CRON'
+# 1st of every month, 10:00 — quick battery self-test
+0 10 1 * * root /usr/bin/upscmd -u admin -p choose_a_strong_password apc@localhost test.battery.start.quick
+CRON
+chmod 600 /etc/cron.d/ups-selftest
 ```
 
-```cron
-# 1st of every month, 3am — quick battery self-test
-0 3 1 * * /usr/bin/upscmd -u admin -p choose_a_strong_password apc test.battery.start.quick
-```
+Two choices here are deliberate:
+
+- **`chmod 600`**, because the line contains the admin password.
+- **Daytime, not 3am.** A battery test briefly moves the load onto the battery. If the battery has quietly died, the host can lose power mid-test — and on a Proxmox box the small hours are usually when backups run (vzdump, PBS jobs, ZFS scrubs). Run the test at an hour when you're likely to be around and nothing heavy is writing to disk.
 
 Check how it went whenever:
 
