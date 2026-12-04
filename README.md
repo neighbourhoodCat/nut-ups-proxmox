@@ -2,7 +2,7 @@
 
 How to make a USB-connected APC UPS shut a Proxmox host down cleanly on power loss, then switch the UPS off so everything restarts clean when power returns. Tested on a real outage with an APC Back-UPS BX950MI.
 
-This covers the standalone case: the UPS is plugged into the host that monitors it. Section 14 covers sharing the UPS with other machines, section 15 the Proxmox-specific parts.
+This covers the standalone case: the UPS is plugged into the host that monitors it. Section 14 covers sharing the UPS with other machines, section 15 the Proxmox-specific parts. Proxmox clusters (HA, quorum) are not covered.
 
 ## Tested on
 
@@ -196,7 +196,7 @@ The password in `MONITOR` must match the `upsmon` password in `upsd.users`.
 
 Without killpower, the host shuts down but the UPS keeps running on battery until it is empty. With it, the UPS turns off after the host is down, and restarts cleanly when power returns.
 
-On USB APC units the driver also needs the runtime flag `allow_killpower`, and the flag can be lost when the driver restarts. This service sets it every time the driver starts, retrying until the UPS answers.
+`allow_killpower = 1` in `ups.conf` sets the flag when the driver starts, but on this USB APC unit the flag was lost after driver restarts, so it is set twice on purpose. This service sets it every time the driver starts, retrying until the UPS answers.
 
 `/etc/systemd/system/nut-killpower.service`:
 
@@ -464,8 +464,8 @@ Compare this with the battery runtime left at 45% (`upsc apc battery.runtime`). 
 - Set a shutdown timeout on slow guests so one stuck VM cannot use up the battery:
 
   ```bash
-  qm set <vmid> --startup order=2,down=60    # VM: stop order 2, wait at most 60 s
-  pct set <ctid> --startup order=1,down=30   # LXC
+  qm set <vmid> --startup order=2,down=60    # VM: start order 2 (stops in reverse), wait at most 60 s
+  pct set <ctid> --startup order=1,down=30   # LXC: start order 1, wait at most 30 s
   ```
 
 Current settings:
