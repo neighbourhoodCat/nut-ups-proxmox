@@ -2,7 +2,7 @@
 
 A from-scratch guide to getting a USB-connected APC UPS to shut your Proxmox host down safely when the power goes out — and to switch the UPS off afterward so everything comes back clean. Written against a real setup (APC Back-UPS BX950MI on a Proxmox host), tested against an actual outage.
 
-This is the standalone case: the UPS plugs into the same machine that monitors it and shuts itself down. Monitoring the UPS from *other* machines on the network is covered as an optional add-on at the end.
+This is the standalone case: the UPS plugs into the same machine that monitors it and shuts itself down. Sharing the UPS with *other* machines on the network is covered as an optional add-on in section 14, and the Proxmox-specific parts (guest shutdown time, BIOS power-on, notifications) in section 15.
 
 ## Tested on
 
@@ -30,7 +30,8 @@ These are the versions this was verified against, not hard requirements — the 
 11. [Check it's talking](#11-check-its-talking)
 12. [Monthly battery self-test](#12-monthly-battery-self-test)
 13. [Troubleshooting](#13-troubleshooting)
-14. [Optional: monitoring from a second machine](#14-optional-monitoring-from-a-second-machine)
+14. [Optional: a second machine on the same UPS](#14-optional-a-second-machine-on-the-same-ups)
+15. [Proxmox specifics](#15-proxmox-specifics)
 
 ---
 
@@ -136,7 +137,7 @@ File: `/etc/nut/upsd.conf`
 LISTEN 127.0.0.1 3493
 ```
 
-Localhost only — the server will only answer programs on this same machine. That's what you want for a standalone setup; it's simpler and it isn't exposing anything to the network. Only widen this if you set up the optional second-machine monitoring at the end, and even then, scope it to a trusted subnet rather than throwing it open.
+Localhost only — the server will only answer programs on this same machine. That's what you want for a standalone setup; it's simpler and it isn't exposing anything to the network. Only widen this if you set up the optional second machine in section 14, and even then, scope it to a trusted subnet rather than throwing it open.
 
 ---
 
@@ -340,30 +341,138 @@ journalctl -u nut-server -u nut-client -n 20
 
 ---
 
-## 14. Optional: monitoring from a second machine
+## 14. Optional: a second machine on the same UPS
 
-If you want a lightweight always-on node to also see UPS status without its own physical connection to the UPS:
+> **Status: written from the NUT man pages and the primary-side config above, not yet run end to end on a second host.** Test it with the wall-plug test from section 11 before you trust it.
 
-**On the primary (UPS-connected) host**, widen the bind in `upsd.conf` — scoped to a trusted subnet, not wide open:
+If a second machine (another Proxmox node, a NAS, a mini PC) is plugged into the same UPS but only one of them can have the USB cable, the USB host becomes the **primary** and the others become **secondaries**. A secondary is not just watching: when the battery runs low it shuts *itself* down too, and the primary waits for it before going down and cutting the power.
 
-```ini
-LISTEN 0.0.0.0 3493
+### On the primary (the host with the USB cable)
+
+1. Switch the mode, because `upsd` is now going to answer the network. `/etc/nut/nut.conf`:
+
+   ```ini
+   MODE=netserver
+   ```
+
+2. Listen on the LAN address as well as localhost — name the address, don't use `0.0.0.0`. `/etc/nut/upsd.conf`:
+
+   ```ini
+   LISTEN 127.0.0.1 3493
+   LISTEN 192.168.1.10 3493
+   ```
+
+3. Add a login for the secondaries. `/etc/nut/upsd.users`:
+
+   ```ini
+   [secondary]
+       password = another_strong_password
+       upsmon secondary
+   ```
+
+   The `upsmon secondary` line is required: it grants the rights a remote `upsmon` needs to log in and follow the UPS (`upsd.users(5)`). A user with only a password can read values with `upsc` but cannot act as a monitor. Keep one `[name]` section per user — a duplicated section is easy to create by pasting twice and confusing to debug.
+
+4. Allow port 3493 from the secondaries only. With the Proxmox firewall enabled, add a host rule (Datacenter or node → Firewall → Add: direction `in`, action `ACCEPT`, protocol `tcp`, dest. port `3493`, source = the secondary's IP). Without a firewall, any machine on the LAN can at least try to log in.
+
+5. Apply:
+
+   ```bash
+   systemctl restart nut-server
+   ss -ltnp | grep 3493        # both addresses should be listed
+   ```
+
+### On each secondary
+
+```bash
+apt install nut-client
 ```
 
-Add a read-only user in `upsd.users`:
+`/etc/nut/nut.conf`:
 
 ```ini
-[secondary]
-    password = another_strong_password
+MODE=netclient
 ```
 
-**On the second host**, install only `nut-client`, then in its `upsmon.conf`:
+`/etc/nut/upsmon.conf`:
 
 ```ini
-MONITOR apc@<primary-host-ip> 1 secondary another_strong_password secondary
+MONITOR apc@192.168.1.10 1 secondary another_strong_password secondary
+MINSUPPLIES 1
+SHUTDOWNCMD "/sbin/shutdown -h +0"
+DEADTIME 15
 ```
 
-`secondary` (rather than `primary`) means this host watches status but doesn't own the shutdown decision — the primary host still handles that.
+```bash
+chmod 640 /etc/nut/upsmon.conf
+systemctl enable --now nut-monitor
+upsc apc@192.168.1.10 ups.status      # OL
+```
+
+Back on the primary, `upsc -c apc@localhost` should now list the secondary's IP next to `127.0.0.1`.
+
+### What happens during an outage
+
+```
+LB (or charge < battery.charge.low) on the primary
+  → primary sets FSD on the UPS
+  → each secondary sees FSD, shuts itself down, its upsmon logs out
+  → primary waits for them (at most HOSTSYNC seconds)
+  → primary shuts down, killpower runs, the UPS cuts its output after ups.delay.shutdown
+```
+
+Two timing traps, both worse when the secondary is a Proxmox node with guests to stop:
+
+- The power cut does not wait for the secondary to *finish*, only to log out. Measure the secondary's real shutdown time (section 15 shows how) and compare it with the primary's own shutdown time plus `ups.delay.shutdown` (`upsc apc ups.delay.shutdown`; 20 s on the BX950MI). If the secondary is slower, raise the delay — on units that expose it as writable (`upsrw apc@localhost` lists it): `upsrw -s ups.delay.shutdown=120 -u admin -p ... apc@localhost`.
+- Put any machine that holds backups (a PBS VM, a NAS) on the side that goes down *first and cleanest*. A half-written backup datastore is worse than a missed backup.
+
+### Watch-only clients
+
+Home Assistant's NUT integration, Uptime Kuma, a Grafana exporter and so on only read values. Give them their own user (with `upsmon secondary` if the tool asks for it) and nothing more — never reuse `admin`.
+
+---
+
+## 15. Proxmox specifics
+
+The steps above work on any Debian box. These are the parts that are particular to a Proxmox host.
+
+### How long does the host take to shut down?
+
+When NUT runs `shutdown -h`, Proxmox first stops every guest (`pve-guests.service`), in reverse startup order, waiting for each one. That time comes out of your battery. Measure it from the last clean reboot instead of guessing:
+
+```bash
+journalctl -b -1 --no-pager | grep -E "Stopping pve-guests|Stopped pve-guests|Reached target shutdown.target"
+```
+
+Example from the host this guide was written on (4 VMs and 5 LXCs running):
+
+```
+11:45:55  Stopping pve-guests.service - PVE guests...
+11:46:53  Stopped pve-guests.service - PVE guests.        ← 58 s for the guests
+11:47:10  Reached target shutdown.target - System Shutdown. ← 75 s in total
+```
+
+Then compare with what the battery has left at the trigger point. `upsc apc` shows `battery.runtime` (seconds at the current load) and `battery.runtime.low`. With `override.battery.charge.low = 45`, the UPS still has roughly 45% of its runtime when the shutdown starts — on a lightly loaded 950 VA unit that is many minutes, far more than 75 s. The margin matters when the battery is old: runtime estimates get optimistic as batteries age, so check `ups.test.result` from the monthly test and re-check this sum after a battery swap or a big change in load.
+
+### Make guests stop cleanly and quickly
+
+- **Install the QEMU guest agent in every VM** and enable it (`qm set <vmid> --agent enabled=1`). Without it, Proxmox can only send an ACPI power-button press, which some guests ignore — then it waits for the full timeout.
+- **Set a startup order** (VM → Options → Start/Shutdown order). Shutdown runs in reverse, so give infrastructure such as DNS, the reverse proxy and storage/backup VMs a *low* order: they start first and stop last.
+- **Mind the shutdown timeout.** A guest that hangs holds up everything behind it. Set a per-guest `down` timeout (Start/Shutdown order → Shutdown timeout) for the slow ones so one stuck VM can't eat the battery.
+
+Check what you have:
+
+```bash
+for id in $(qm list | awk 'NR>1{print $1}'); do echo "VM $id: $(qm config $id | grep -E '^(agent|startup|onboot):' | tr '\n' ' ')"; done
+for id in $(pct list | awk 'NR>1{print $1}'); do echo "CT $id: $(pct config $id | grep -E '^(startup|onboot):' | tr '\n' ' ')"; done
+```
+
+### Coming back up
+
+Killpower only helps if the host turns itself back on when the UPS restarts. That is a **BIOS/UEFI setting**, usually called *Restore on AC power loss*, *AC back* or *After power failure*: set it to **Power On** (not *Last state* — the last state was "off", because NUT shut it down). Then set `onboot: 1` on the guests that should start by themselves.
+
+### Notifications
+
+`NOTIFYMSG` lines in `upsmon.conf` only change the text; by default upsmon just writes to syslog and runs `wall`. If you want to hear about it (Telegram, email, ntfy), you need a `NOTIFYCMD` script plus `NOTIFYFLAG <event> SYSLOG+WALL+EXEC` for the events you care about (`ONBATT`, `ONLINE`, `LOWBATT`, `FSD`, `COMMBAD`, `REPLBATT`). Until you add that, the only trace of a power cut is in `journalctl -u nut-monitor`.
 
 ---
 
