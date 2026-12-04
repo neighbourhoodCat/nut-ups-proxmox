@@ -423,10 +423,10 @@ Low battery on the primary
   → primary sets FSD
   → secondaries shut down and log out
   → primary waits up to HOSTSYNC seconds
-  → primary shuts down, UPS turns off after ups.delay.shutdown
+  → primary shuts down and sends killpower to the UPS
 ```
 
-- The primary waits for secondaries to log out, not to finish shutting down. If a secondary takes longer than the primary's shutdown plus `ups.delay.shutdown` (20 s on the BX950MI), raise the delay if your UPS allows it: `upsrw -s ups.delay.shutdown=120 -u admin -p ... apc@localhost`.
+- The primary waits for secondaries to log out, not to finish shutting down. Measure the secondary's shutdown time (section 15) and make sure it finishes before the UPS turns off.
 - Machines holding backups (PBS, NAS) should shut down first.
 
 ### Read-only clients
