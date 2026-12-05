@@ -272,13 +272,43 @@ device.model: Back-UPS BX950MI
 
 **Safe test:** unplug the UPS from the wall (not the host from the UPS). `ups.status` should change to `OB`. Plug it back in within a few minutes and it returns to `OL`. Nothing shuts down as long as the battery stays above the 45% threshold.
 
-**Full test** (the host will shut down):
+**Full test** (the host and every guest will shut down). Do it once, so you know the whole chain works before a real outage tests it for you.
+
+Before you start:
+
+- Be next to the host and the UPS. Not over SSH from somewhere else: if something goes wrong, someone has to press the power button.
+- If you reach the host through a VPN that runs on this host (Tailscale subnet router, WireGuard in a guest), connect over the local network instead, or you lose the session when the host goes down.
+- Set the BIOS option from section 15 (*Restore on AC power loss* = **Power On**) first, or the host will not come back by itself.
+
+Steps:
+
+1. **Unplug the UPS from the wall.** Wait until `upsc apc@localhost ups.status` shows `OB`.
+2. Start the shutdown:
+
+   ```bash
+   upsmon -c fsd
+   ```
+
+3. Wait. The guests stop, the host powers off, and a little later the UPS switches its output off (lights and beeping stop).
+4. **Plug the UPS back in.** Don't press anything. The UPS turns on, and the host should boot by itself and start the guests that have `onboot: 1`.
+
+Always unplug first. Many APC units ignore the power-off command while they are on mains power. If you run `fsd` with the UPS still plugged in, the host shuts down, the UPS never turns off, and the host stays off until someone presses the power button. The BX950MI used here does this; see [NUT issue #3481](https://github.com/networkupstools/nut/issues/3481).
+
+What it looked like here (BX950MI, 4 VMs, 5 LXCs):
+
+| Time after `fsd` | What happened |
+|---|---|
+| 0 s | `upsc` shows `FSD OB` |
+| ~8 s | NUT stops, killpower is sent to the UPS |
+| ~70 s | All guests stopped, host powered off |
+| ~3 min | UPS switches its output off |
+| after plugging back in | Host boots by itself; all guests running within a minute of the host coming up |
+
+Afterwards, check the previous boot's log:
 
 ```bash
-upsmon -c fsd
+journalctl -b -1 --no-pager | grep -E "User requested FSD|Finished systemd-poweroff"
 ```
-
-This runs the real sequence: shutdown, killpower, then the host should boot again when the UPS comes back. Do it once so you know the whole chain works.
 
 ---
 
@@ -314,7 +344,7 @@ upsc apc@localhost ups.test.result
 | `upsc` says "Data stale" | Driver not running. Check `upsdrvctl status`, reseat the USB cable |
 | `Connection refused` | `upsd` not running, or wrong `LISTEN` address |
 | Driver cannot claim the device | Another program holds the USB port, usually `apcupsd`. Remove it |
-| Host shuts down but UPS stays on | killpower did not run, or the `POWERDOWNFLAG` path is wrong |
+| Host shuts down but UPS stays on | During a test: the UPS was still plugged into the wall (see section 11). Otherwise: killpower did not run, or the `POWERDOWNFLAG` path is wrong |
 | Host does not boot when power returns | Check the UPS auto-restart setting and the BIOS setting in section 15 |
 | "ordering cycle" between `nut-driver@apc` and `nut-server` in the boot log | Usually harmless. Confirm both are running after boot |
 
@@ -493,4 +523,4 @@ Set the BIOS/UEFI option *Restore on AC power loss* (or *AC back*, *After power 
 
 ---
 
-*Running on a Proxmox host with an APC Back-UPS BX950MI. The full chain (detection, shutdown, killpower) was verified in a real outage, and the monthly self-test runs on schedule.*
+*Running on a Proxmox host with an APC Back-UPS BX950MI. The full chain (detection, shutdown, killpower, power-on when mains returns) was verified in a real outage and again with the wall-plug test in section 11, and the monthly self-test runs on schedule.*
